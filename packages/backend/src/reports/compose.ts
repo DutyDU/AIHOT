@@ -14,7 +14,7 @@ import { addDays, beijingAt, beijingDate, beijingTime, isoWeekLabel, isoWeekRang
 import { sql } from "../db.ts";
 import { logError } from "../lib/log-error.ts";
 import { chatJson } from "../providers/llm.ts";
-import { completeReceipt } from "../providers/receipts.ts";
+import { completeReceipt, failureKind } from "../providers/receipts.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { emit } from "../modules.ts";
 import { arrangeDaily, candidates, dailyEdition, dailyPicks, periodEntries, sectionKeyOf, SECTIONS, type Candidate, type EditionEntry } from "./edition.ts";
@@ -237,7 +237,8 @@ async function composePeriod(kind: "weekly" | "monthly", key: string, startDate:
     written = res.data;
     receiptId = res.receiptId;
   } catch (error) {
-    if (shutdownSignal.signal.aborted) throw error;
+    // A closed model window is not a reason to publish without the overview: defer the issue.
+    if (shutdownSignal.signal.aborted || failureKind(error) === "deferred") throw error;
     console.error(JSON.stringify({ level: "warn", msg: "period writer failed; the issue goes out with its plain overview", report: `${kind}:${key}`, error: logError(error) }));
   }
   const usable = (text: string | undefined, max: number) => {
@@ -337,6 +338,8 @@ export async function composeDueReports(now = new Date(), limit = 8): Promise<{ 
       } catch (error) {
         // An issue interrupted by the stop is not a failure: it is written after the restart.
         if (shutdownSignal.signal.aborted) break kinds;
+        // A closed model window writes the issue after it opens; it is not a missing edition.
+        if (failureKind(error) === "deferred") continue;
         failed.push(`${k.kind}:${key}`);
         console.error(JSON.stringify({ level: "error", msg: "report failed", report: `${k.kind}:${key}`, error: logError(error) }));
       }

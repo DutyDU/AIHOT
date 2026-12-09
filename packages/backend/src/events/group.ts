@@ -120,7 +120,7 @@ const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 function isOutageLike(error: unknown): boolean {
   const kind = failureKind(error);
-  return kind === "outage" || kind === "budget" || kind === "off";
+  return kind === "outage" || kind === "budget" || kind === "off" || kind === "deferred";
 }
 
 // Compact gray-zone identity judgement (single call with modelRoute("group") failover)
@@ -291,7 +291,7 @@ async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<D
     // committed before an optional downstream operation failed. Shutdown, budget waits, transient
     // contention, and an unbilled provider outage leave work pending for retry/sweep.
     const kind = failureKind(error);
-    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
+    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy" || kind === "deferred";
     await sql`
       UPDATE articles SET
         grouping_status = ${waiting ? "pending" : "failed"},

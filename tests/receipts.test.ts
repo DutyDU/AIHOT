@@ -11,6 +11,7 @@ import { chatJson } from "@aihot/backend/providers/llm";
 import { embeddingsAvailable, ensureEmbeddings } from "@aihot/backend/providers/embeddings";
 import { estimatedCharge, freshTokens } from "@aihot/backend/providers/prices";
 import { assertAccepted, completeReceipt, failureKind, isArchivedReceiptResponse, ModelUnavailableError, ProviderRejectedError, BudgetExceededError, logicalKeyFor, markStalePendingReceipts, ModelOutputError, paidRequest, providerStopKey, pruneCompletedReceiptResponses, ReceiptArchivedError, ReceiptUnknownError, stopsBatchRun } from "@aihot/backend/providers/receipts";
+import { ModelWindowClosedError } from "@aihot/backend/lib/model-window";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
 
 const usage = { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 };
@@ -451,6 +452,8 @@ test("freshTokens clamps cached > prompt to zero and stopsBatchRun classifies ru
   assert.equal(charge, (150 / 1e6) * 0.5);
 
   assert.equal(stopsBatchRun(new ModelUnavailableError("off")), true);
+  assert.equal(stopsBatchRun(new ModelWindowClosedError(new Date())), true);
+  assert.equal(failureKind(new ModelWindowClosedError(new Date())), "deferred");
   assert.equal(stopsBatchRun(new BudgetExceededError("s", "minute", 60)), true);
   assert.equal(stopsBatchRun(new ProviderRejectedError("503", 503, true)), true);
   assert.equal(stopsBatchRun(new ProviderRejectedError("402", 402, false, true)), true);

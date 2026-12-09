@@ -20,7 +20,7 @@ import { logError } from "../lib/log-error.ts";
 import { serverModules, type FeedbackGuardVerdict } from "../modules.ts";
 import { downloadImage, ImageRefusedError, sendToChat, uploadImage } from "../notify/feishu.ts";
 import { chatJson } from "../providers/llm.ts";
-import { completeReceipt } from "../providers/receipts.ts";
+import { completeReceipt, failureKind } from "../providers/receipts.ts";
 
 export const FEEDBACK_SCREENSHOTS_DIR = "feedback-screenshots";
 
@@ -396,7 +396,17 @@ async function pushFeedback(id: number): Promise<"sent" | "kept" | "disabled" | 
     if (guard?.action === "spam") {
       if (await settleAutoSpam(id, guard.reason)) return "dropped";
     } else if (guard?.action !== "keep") {
-      const verdict = await judgeFeedback(fb).catch(() => null);
+      let verdict: Awaited<ReturnType<typeof judgeFeedback>> | null = null;
+      try {
+        verdict = await judgeFeedback(fb);
+      } catch (error) {
+        // A closed model window holds the report for the forwarding sweep to judge when it opens.
+        // Every other model failure still lets the report through unjudged.
+        if (failureKind(error) === "deferred") {
+          await sql`UPDATE feedback SET forward_error = ${"等待模型时段开放后判定"}, updated_at = now() WHERE id = ${id}`;
+          return "kept";
+        }
+      }
       if (verdict?.data.noise) {
         if (await settleAutoSpam(id, "模型判断没有内容", verdict.receiptId)) return "dropped";
       } else if (verdict) {

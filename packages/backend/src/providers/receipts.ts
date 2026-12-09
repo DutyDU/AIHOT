@@ -10,6 +10,7 @@
 import { inBatches, sql, type Db } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
+import { assertModelWindowOpen, ModelWindowClosedError } from "../lib/model-window.ts";
 
 export const AUTO_RELEASE_NOTE = "自动放行：结果未知超过 30 分钟，未核对是否计费";
 
@@ -71,15 +72,17 @@ export class ModelOutputError extends Error {
  * - budget: the service's budget window is full (or set to 0); nothing was sent
  * - busy: the same request is in flight elsewhere; nothing was sent
  * - outage: the provider turned the request away for now (rate limit, server error, no connection), unbilled
+ * - deferred: MODEL_CALL_WINDOW is closed; nothing was sent, and the caller waits for the next window
  * - unknown: it may have been billed and is not sent again until released (operations/recover.ts)
  * - refused: the provider refused it; the same request would be refused again
  * - unusable: an answer came back that cannot be used
  * - other: anything else (the database, a bug)
  * A worker that is stopping is the worker's state, not the error's: callers that stop on it check shutdownSignal.
  */
-export type FailureKind = "off" | "budget" | "busy" | "outage" | "unknown" | "refused" | "unusable" | "other";
+export type FailureKind = "off" | "deferred" | "budget" | "busy" | "outage" | "unknown" | "refused" | "unusable" | "other";
 
 export function failureKind(error: unknown): FailureKind {
+  if (error instanceof ModelWindowClosedError) return "deferred";
   if (error instanceof ModelUnavailableError) return "off";
   if (error instanceof BudgetExceededError) return "budget";
   if (error instanceof ReceiptBusyError) return "busy";
@@ -99,7 +102,7 @@ export function failedReceiptId(error: unknown): number | null {
  * budget, an account refusal, the same request in flight, or the provider down for now.
  */
 export function stopsBatchRun(error: unknown): boolean {
-  return ["off", "budget", "busy", "outage"].includes(failureKind(error))
+  return ["off", "deferred", "budget", "busy", "outage"].includes(failureKind(error))
     || (error instanceof ProviderRejectedError && error.accessRefused);
 }
 
@@ -192,6 +195,8 @@ export interface ReceiptRequest {
   attemptTag?: string;
   /** A backup request continues this logical request without resending its unknown primary (marked on the primary). */
   fallbackFor?: string;
+  /** A model or embedding request: MODEL_CALL_WINDOW is checked before anything is reserved or sent. */
+  modelGate?: boolean;
 }
 
 export interface ReceiptResult {
@@ -304,6 +309,9 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
       return { receiptId: saved.id, response: payload, reused: true };
     }
   }
+
+  // Reuse a paid answer before the window check: a settled receipt costs nothing now.
+  if (req.modelGate) assertModelWindowOpen();
 
   const claimed = await sql.begin(async (tx) => {
     // Serialise budget checks per service so concurrent workers cannot overshoot.

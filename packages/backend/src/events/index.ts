@@ -62,7 +62,7 @@ function decodeLegacyFloatArray(data: Buffer | null): Int8Vector | null {
 
 function isOutageLike(error: unknown): boolean {
   const kind = failureKind(error);
-  return kind === "outage" || kind === "budget" || kind === "off";
+  return kind === "outage" || kind === "budget" || kind === "off" || kind === "deferred";
 }
 
 function decodeRowVector(vecI8: Buffer | null, legacyVec: Buffer | null): Int8Vector | null {

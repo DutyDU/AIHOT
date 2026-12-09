@@ -680,7 +680,7 @@ async function runGroupSignal(articleId: string, opts: SignalOptions): Promise<G
     return res;
   } catch (error) {
     const kind = failureKind(error);
-    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
+    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy" || kind === "deferred";
     await sql`
       UPDATE articles SET
         grouping_status = ${waiting ? "pending" : "failed"},

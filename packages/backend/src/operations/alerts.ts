@@ -27,6 +27,7 @@ import { sendAlert } from "../notify/feishu.ts";
 import { stepsOnService } from "../editorial/models.ts";
 import { backupConfigured, lastBackupStatus } from "./backup.ts";
 import { GROUPING_WARN_AFTER_MS, waitingSelectedNews } from "./grouping.ts";
+import { currentModelWindowOpenStart, modelWindowOpen } from "../lib/model-window.ts";
 import { currentSignals } from "../events/hot.ts";
 import { upstreamFindings } from "../media/upstream.ts";
 import { serverModules } from "../modules.ts";
@@ -219,7 +220,14 @@ const watchingProcessing = (open: AlertState) => (collectionEnabled() && modelsO
 
 async function selectedGrouping(now: number, open: AlertState): Promise<Finding[]> {
   if (!watchingProcessing(open)) return [];
-  const waiting = (await waitingSelectedNews()).filter((item) => open["content.grouping"] || now - item.since.getTime() >= GROUPING_WARN_AFTER_MS);
+  // Waiting while MODEL_CALL_WINDOW is closed is expected; do not open a new incident, but keep an
+  // incident that was already open (dropping it would report a false recovery).
+  const closed = !modelWindowOpen(new Date(now));
+  if (closed && !open["content.grouping"]) return [];
+  // Give work deferred by the window its full warning time from the moment it can run.
+  const openStart = currentModelWindowOpenStart(new Date(now)).getTime();
+  const waiting = (await waitingSelectedNews()).filter((item) =>
+    closed || open["content.grouping"] || now - Math.max(item.since.getTime(), openStart) >= GROUPING_WARN_AFTER_MS);
   if (!waiting.length) return [];
   const manual = waiting.filter((item) => item.recovery === "manual").length;
   const receipt = waiting.some((item) => item.recovery === "receipt");
@@ -238,6 +246,10 @@ async function selectedGrouping(now: number, open: AlertState): Promise<Finding[
 
 async function contentProcessing(now: number, open: AlertState): Promise<Finding[]> {
   if (!watchingProcessing(open)) return [];
+  // A closed model window intentionally leaves articles new; do not open a new incident, but keep
+  // one that was already open so the window does not read as a recovery.
+  const closed = !modelWindowOpen(new Date(now));
+  if (closed && !open["content.process"]) return [];
   // An article still new two hours after discovery is overdue, and one failed in the last three hours counts.
   // While an announced incident is open, the windows stay where its first detection put them: time passing
   // cannot remove unfinished articles from it. The alert's duration starts at detection, not article age.
@@ -245,7 +257,9 @@ async function contentProcessing(now: number, open: AlertState): Promise<Finding
   const detectedAt = incident ? Math.min(now, Date.parse(incident.since)) : now;
   const overdueBefore = now - 2 * 3600_000;
   const waitingAfter = new Date(detectedAt - 2 * 86400_000);
-  const waitingBefore = new Date(incident ? Math.max(overdueBefore, detectedAt) : overdueBefore);
+  // Articles discovered during a closed window get their two hours from the open that follows.
+  const openStart = currentModelWindowOpenStart(new Date(now)).getTime();
+  const waitingBefore = new Date(!closed && openStart > 0 && now - openStart < 2 * 3600_000 ? 0 : (incident ? Math.max(overdueBefore, detectedAt) : overdueBefore));
   const failedAfter = new Date(detectedAt - 3 * 3600_000);
   const unfinished = sql`(processing_state = 'new' AND discovered_at > ${waitingAfter} AND discovered_at < ${waitingBefore})
     OR (processing_state = 'failed' AND discovered_at > ${failedAfter})`;

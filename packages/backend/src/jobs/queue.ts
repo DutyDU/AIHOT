@@ -245,7 +245,7 @@ export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: 
     try {
       return await handler(job.data);
     } catch (error) {
-      if (failureKind(error) !== "budget") {
+      if (failureKind(error) !== "budget" && failureKind(error) !== "deferred") {
         const logged = logError(error);
         const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
         console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "queue job failed", job: name, ms: Math.round(performance.now() - started), sig, err: logged }));
@@ -266,7 +266,7 @@ export async function workModuleQueues(boss: PgBoss): Promise<void> {
         const output = await queue.run(jobs.map(job => job.data) as never[]);
         return jobs.map(job => ({ id: job.id, status: "completed" as const, output }));
       } catch (error) {
-        if (failureKind(error) !== "budget") {
+        if (failureKind(error) !== "budget" && failureKind(error) !== "deferred") {
           const logged = logError(error);
           const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
           console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "module queue failed", job: queue.name, ms: Math.round(performance.now() - started), sig, err: logged }));
@@ -289,9 +289,9 @@ export async function recordRun<T>(job: string, fn: () => Promise<T>): Promise<T
     await sql`UPDATE job_runs SET status = 'ok', finished_at = now(), detail = ${sql.json(detail as never)} || jsonb_build_object('owner', detail->'owner') WHERE id = ${row!.id} AND status = 'running'`;
     return result;
   } catch (error) {
-    // A paid-call budget is an expected pause, not a failure: record it as skipped so the runs page
-    // keeps its alarms for real failures. Other errors stay failures.
-    const skipped = failureKind(error) === "budget";
+    // A paid-call budget or a closed model window is an expected pause, not a failure: record it as
+    // skipped so the runs page keeps its alarms for real failures. Other errors stay failures.
+    const skipped = failureKind(error) === "budget" || failureKind(error) === "deferred";
     if (!skipped) {
       const logged = logError(error);
       const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });

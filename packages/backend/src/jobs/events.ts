@@ -7,6 +7,8 @@ import { settleNonEditorial } from "./content.ts";
 import { articlePriority, enqueue, ensureQueue, QUEUES, work } from "./queue.ts";
 import { sql } from "../db.ts";
 import { isHistorical, newsCondition } from "../content/materials.ts";
+import { failureKind } from "../providers/receipts.ts";
+import { ModelWindowClosedError } from "../lib/model-window.ts";
 
 export async function registerEventJobs(boss: PgBoss) {
   // Serial on purpose: two reports of the same new fact must neither both create it nor double-bill judgement.
@@ -48,7 +50,18 @@ export async function registerEventJobs(boss: PgBoss) {
     }
     return res;
   });
-  await work(boss, QUEUES.digest, { localConcurrency: 3, pollingIntervalSeconds: 5 }, ({ storyId }) => composeStoryDigest(storyId));
+  await work(boss, QUEUES.digest, { localConcurrency: 3, pollingIntervalSeconds: 5 }, async ({ storyId }) => {
+    try {
+      return await composeStoryDigest(storyId);
+    } catch (error) {
+      // The model window closed: retry once it opens instead of using up pg-boss's retries.
+      if (failureKind(error) === "deferred") {
+        await enqueue(QUEUES.digest, { storyId }, { singletonKey: `story:${storyId}`, startAfter: (error as ModelWindowClosedError).opensAt });
+        return { deferred: true };
+      }
+      throw error;
+    }
+  });
 }
 
 /**

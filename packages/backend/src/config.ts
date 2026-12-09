@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { DEPLOYMENT, SITE } from "@aihot/site";
+import { validateModelWindow } from "./lib/model-window.ts";
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 
@@ -118,3 +119,7 @@ export function assertProductionSecrets(names: ReadonlyArray<readonly [Credentia
   if (config.allowPrivateNetworkFetch) problems.push("ALLOW_PRIVATE_NETWORK_FETCH");
   if (problems.length > 0) throw new Error(`Refusing to start in production: ${problems.join(", ")}`);
 }
+
+// Fail at startup on a malformed MODEL_CALL_WINDOW instead of on every job; also warns when a
+// closed gap is long enough to suppress group pushes (notify/selected-content.ts).
+validateModelWindow();
