@@ -67,6 +67,9 @@ export interface ReportDetail {
   issueNumber: number;
   title: string;
   generatedAt: string;
+  /** The issue's coverage window [windowStart, windowEnd) in ISO 8601. */
+  windowStart?: string;
+  windowEnd?: string;
   lead: { title: string; leadParagraph: string } | null;
   /** The still-public item the front page leads with (its headline links there). */
   leadItemId: string | null;
@@ -84,6 +87,8 @@ export interface ReportDetail {
   readingMinutes: number;
   prev: string | null;
   next: string | null;
+  /** On sites with an English edition, true only when the EN report passes atomic front readiness. */
+  enIndexable?: boolean;
   /** The pages its paragraphs and summaries name (mentions.ts). */
   mentions: MentionTarget[];
 }

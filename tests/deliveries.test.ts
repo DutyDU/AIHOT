@@ -4,11 +4,16 @@ import { pollFor } from "./poll.ts";
 // A lost reply must still suppress regrouped siblings; enabling a group must not replay older items.
 import { gate, tag } from "./setup.ts";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { addDays, beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
-import { compactSentDeliveryPayloads, deliverContent, resendDelivery } from "@aihot/backend/notify/deliver";
+import { installModules } from "@aihot/backend/modules";
+import { compactSentDeliveryPayloads, deliverContent, ensureContentTargets, FEISHU_REPORT_TARGET, markStaleDeliveries, resendDelivery } from "@aihot/backend/notify/deliver";
+import { pushDueReports } from "@aihot/backend/notify/reports";
 import { pushSelected } from "@aihot/backend/notify/selected";
+import { dueDaily, dueMonthly, dueWeekly } from "@aihot/backend/reports/compose";
 
 const T = tag();
 const TARGET = `test-delivery-${T}`;
@@ -92,15 +97,37 @@ test("a disabled target cannot receive a manual retry", async () => {
   } finally { await sql`UPDATE notify_targets SET enabled = true WHERE key = ${TARGET}`; }
 });
 
-async function selectedItem() {
+async function selectedItem(source = TARGET) {
   const id = `delivery-item-${tag()}`;
-  await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${TARGET}, 'Delivery test', 'rss', 'T1') ON CONFLICT DO NOTHING`;
+  await sql`INSERT INTO sources (id, name, kind, tier) VALUES (${source}, 'Delivery test', 'rss', 'T1') ON CONFLICT DO NOTHING`;
   await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
-    VALUES (${id}, ${TARGET}, ${id}, 'https://example.com/delivery', ${id}, now() - interval '1 minute', now() - interval '1 minute')`;
+    VALUES (${id}, ${source}, ${id}, 'https://example.com/delivery', ${id}, now() - interval '1 minute', now() - interval '1 minute')`;
   await sql`INSERT INTO publications (article_id, title, source_id, channel, url, published_at, discovered_at, timeline_at, sort_at, eligible, selected, visible_after, visibility)
-    VALUES (${id}, ${id}, ${TARGET}, 'news', 'https://example.com/delivery', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', true, true, now() - interval '1 minute', 'public')`;
+    VALUES (${id}, ${id}, ${source}, 'news', 'https://example.com/delivery', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', true, true, now() - interval '1 minute', 'public')`;
   return id;
 }
+
+const event = async () => (await sql<{ id: number }[]>`INSERT INTO stories (public_id, title) VALUES (${randomUUID()}, 'one event') RETURNING id`)[0]!.id;
+/** Another selected report of `fact`, arriving `at`. */
+async function alsoIn(fact: number, at: Date, source = TARGET) {
+  const id = await selectedItem(source);
+  await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact}, ${id}, 'report')`;
+  await sql`UPDATE publications SET fact_id = ${fact}, discovered_at = ${at}, timeline_at = ${at} WHERE article_id = ${id}`;
+  return id;
+}
+/** A selected report with a fact of its own, arriving `at`: one side of `story`, or a fact outside any event. */
+async function reportOf(story: number | null, at: Date, source = TARGET) {
+  const [fact] = await sql<{ id: number }[]>`INSERT INTO facts (public_id, story_id, title)
+    VALUES (${`delivery-fact-${tag()}`}, ${story}, 'one side of the event') RETURNING id`;
+  return { id: await alsoIn(fact!.id, at, source), fact: fact!.id };
+}
+const cardsOf = async (articleId: string) => (await sql<{ target_key: string }[]>`
+  SELECT target_key FROM deliveries WHERE subject_kind = 'selected' AND subject_id = ${articleId} AND status = 'sent' ORDER BY target_key`).map((r) => r.target_key);
+// Arrivals around the coming Beijing midnight: the day is the readers' day, every report is still live
+// when it is pushed, and no test waits for a clock.
+const MIDNIGHT = beijingMidnight(addDays(beijingDate(new Date()), 1)).getTime();
+const EVENING = new Date(MIDNIGHT - 20 * 60_000), LATER = new Date(MIDNIGHT - 30_000);
+const MORNING = new Date(MIDNIGHT + 30_000), DAY_AFTER = new Date(MIDNIGHT + 86_400_000 + 30_000);
 
 test("a withdrawn selected item cannot be sent through manual recovery", async () => {
   const articleId = await selectedItem();
@@ -185,6 +212,162 @@ test("regrouping the same selected article cannot send it again under a new fact
   }
 });
 
+// Failure cases: every side of one event sends its own card the same night; the second group still gets
+// the later sides; the day turns at UTC midnight; a side held back and selected again after regrouping
+// goes out late past midnight; an article found days ago and placed as today's news (a partner article)
+// counts on the day it was found; one card a day lets a fact repeat on the next day; a fact outside any
+// event is held by an unrelated one.
+test("an event sends each group one card a Beijing day, and a fact never a second one", async () => {
+  const second = `${TARGET}-second`;
+  await sql`INSERT INTO notify_targets (key, purpose, kind, config_ref, enabled) VALUES (${second}, 'content', 'feishu_webhook', 'TEST_DELIVERY_WEBHOOK', true)`;
+  const groups = [TARGET, second];
+  try {
+    const story = await event();
+    const first = await reportOf(story, EVENING), side = await reportOf(story, LATER);
+    const before = requests.length;
+    await pushSelected(first.id);
+    assert.deepEqual(await cardsOf(first.id), groups);
+    assert.equal((await pushSelected(side.id)).status, "skipped");
+    assert.equal(requests.length - before, 2, "another side of the event the same day stays on the site");
+    assert.equal((await sql`SELECT 1 FROM deliveries WHERE subject_id = ${side.id}`).length, 0);
+    await pushSelected(side.id, MORNING);
+    assert.equal(requests.length - before, 2, "selected again past midnight, it is still a side of its own day");
+    const placed = await reportOf(story, LATER);
+    await sql`UPDATE publications SET discovered_at = ${new Date(+LATER - 3 * 86_400_000)} WHERE article_id = ${placed.id}`;
+    await pushSelected(placed.id);
+    assert.equal(requests.length - before, 2, "found days ago and placed as today's news, it is a side of today");
+
+    const alone = await reportOf(null, LATER);
+    await pushSelected(alone.id);
+    assert.deepEqual(await cardsOf(alone.id), groups, "a fact outside any event is nobody's side");
+
+    const next = await reportOf(story, MORNING), another = await reportOf(story, MORNING);
+    await pushSelected(next.id);
+    assert.deepEqual(await cardsOf(next.id), groups, "past Beijing midnight the event may speak again");
+    await pushSelected(another.id);
+    assert.deepEqual(await cardsOf(another.id), [], "and again only once");
+
+    const repeat = await alsoIn(first.fact, DAY_AFTER);
+    const sent = requests.length;
+    await pushSelected(repeat);
+    assert.equal(requests.length, sent, "a fact the groups were told is not told again on a later day");
+  } finally { await sql`UPDATE notify_targets SET enabled = false WHERE key = ${second}`; }
+});
+
+// Failure cases: a card that did not arrive frees the event for the next side, or its fact for a report
+// of the next day, so recovery by hand makes two cards; or recovery sends a different report from the
+// one that failed.
+test("a first card that failed still stands for its event that day and its fact until it is sent again by hand", async () => {
+  const story = await event();
+  const first = await reportOf(story, EVENING), side = await reportOf(story, LATER);
+  const nextDay = await alsoIn(first.fact, MORNING);
+  const before = requests.length;
+  answer = async () => Response.json({ code: 99 });
+  try { await pushSelected(first.id); }
+  finally { answer = async () => Response.json({ code: 0 }); }
+  const [failed] = await sql<{ id: number; status: string }[]>`SELECT id, status FROM deliveries WHERE target_key = ${TARGET} AND subject_id = ${first.id}`;
+  assert.equal(failed!.status, "failed");
+  await pushSelected(side.id);
+  await pushSelected(nextDay);
+  assert.equal(requests.length - before, 1);
+  assert.equal((await resendDelivery(failed!.id)).status, "sent");
+  await pushSelected(side.id);
+  await pushSelected(nextDay);
+  assert.equal(requests.length - before, 2);
+  assert.deepEqual([await cardsOf(first.id), await cardsOf(side.id), await cardsOf(nextDay)], [[TARGET], [], []]);
+});
+
+// Failure cases: an event merged into another after its card went out leaves the survivor free to send a
+// second card that day, or holds the survivor back on the next day.
+test("the card an event sent before it was merged away that day is the surviving event's card", async () => {
+  const survivor = await event(), merged = await event();
+  const sent = await reportOf(merged, EVENING);
+  await pushSelected(sent.id);
+  // As mergeStoryInto moves them: the facts go to the survivor, and the merged event points at it.
+  await sql`UPDATE facts SET story_id = ${survivor} WHERE story_id = ${merged}`;
+  await sql`UPDATE stories SET merged_into = ${survivor} WHERE id = ${merged}`;
+  const side = await reportOf(survivor, LATER), next = await reportOf(survivor, MORNING);
+  await pushSelected(side.id);
+  await pushSelected(next.id);
+  assert.deepEqual([await cardsOf(sent.id), await cardsOf(side.id), await cardsOf(next.id)], [[TARGET], [], [TARGET]]);
+});
+
+// Failure cases: the owner's own article takes the event's card of the day, or waits behind it.
+// Failure cases: the owner's own article is held because another report of the same news went first, or
+// holds that report back; or, regrouped and selected again, it is sent a second time.
+test("an independent selected source neither takes nor waits for the event's card of the day, nor for its fact's", async () => {
+  const own = `${TARGET}-own`;
+  installModules([{ name: "test-presentation", independentSelectedSources: [own] }]);
+  try {
+    const story = await event();
+    const reports = [await reportOf(story, EVENING, own), await reportOf(story, EVENING), await reportOf(story, EVENING), await reportOf(story, EVENING, own)];
+    for (const report of reports) await pushSelected(report.id);
+    assert.deepEqual(await Promise.all(reports.map((r) => cardsOf(r.id))), [[TARGET], [TARGET], [], [TARGET]]);
+
+    // Grouped into the fact of a card the group already has, the owner's article is still sent; and its
+    // card does not hold back the next day's report of that fact.
+    const sameFact = await alsoIn(reports[1]!.fact, LATER, own);
+    await pushSelected(sameFact);
+    assert.deepEqual(await cardsOf(sameFact), [TARGET], "the owner's article beside an official card of the same news");
+    const other = await event();
+    const first = await reportOf(other, EVENING, own);
+    await pushSelected(first.id);
+    const official = await alsoIn(first.fact, MORNING);
+    await pushSelected(official);
+    assert.deepEqual(await cardsOf(official), [TARGET], "the news gets its card though the owner's article on it went first");
+    const before = requests.length;
+    await pushSelected(sameFact);
+    assert.equal(requests.length, before, "once sent, the owner's article is not sent again");
+    // Sent, or dropped by hand, under its fact's key before each of the owner's articles was keyed by itself:
+    // that card still counts, a drop as much as a send.
+    for (const status of ["sent", "skipped"]) {
+      const earlier = await reportOf(null, EVENING, own);
+      await sql`INSERT INTO deliveries (target_key, subject_kind, subject_id, dedupe_key, status)
+        VALUES (${TARGET}, 'selected', ${earlier.id}, ${`selected:fact:${earlier.fact}`}, ${status})`;
+      await pushSelected(earlier.id);
+      assert.equal(requests.length, before, `an article ${status} under the earlier key is not sent again`);
+    }
+    // Two of the owner's articles on the same news: each its own card.
+    const one = await reportOf(null, EVENING, own);
+    const two = await alsoIn(one.fact, LATER, own);
+    for (const id of [one.id, two]) await pushSelected(id);
+    assert.deepEqual([await cardsOf(one.id), await cardsOf(two)], [[TARGET], [TARGET]], "two of the owner's articles on one fact, two cards");
+  } finally { installModules([]); }
+});
+
+/** A selected digest (a composite report, a page of several items) naming `facts`, arriving `at`. */
+async function digestOf(facts: number[], at: Date) {
+  const id = await selectedItem();
+  const [analysis] = await sql<{ id: number }[]>`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+    VALUES (${id}, 1, 'rule', 'pass', 'ai-models', ${id}, '汇总', 80, true, ${sql.json({ scope: "composite" })}) RETURNING id`;
+  await sql`UPDATE publications SET analysis_id = ${analysis!.id}, discovered_at = ${at}, timeline_at = ${at} WHERE article_id = ${id}`;
+  for (const fact of facts) await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact}, ${id}, 'mention')`;
+  return id;
+}
+
+// Failure cases: a digest naming one event sent beside that event's card of the day; a digest arriving first
+// taking the event's card, so the event's own news is held back; a digest naming two events held by one of
+// them; the event's card of one day holding a digest of the next.
+test("a digest naming one event goes under that event's card of the day, and never takes it", async () => {
+  const story = await event(), other = await event();
+  const elsewhere = await reportOf(other, EVENING);
+  const first = await digestOf([elsewhere.fact], EVENING);
+  await pushSelected(first);
+  const launch = await reportOf(other, EVENING);
+  await pushSelected(launch.id);
+  assert.deepEqual([await cardsOf(first), await cardsOf(launch.id)], [[TARGET], [TARGET]], "arriving first it is sent, and the event still gets its card");
+
+  const news = await reportOf(story, EVENING), listing = await reportOf(story, EVENING);
+  await pushSelected(news.id);
+  const under = await digestOf([news.fact, listing.fact], LATER);
+  const both = await digestOf([news.fact, elsewhere.fact], LATER);
+  const nextDay = await digestOf([news.fact], MORNING);
+  for (const id of [under, both, nextDay]) await pushSelected(id);
+  assert.deepEqual(await cardsOf(under), [], "the event (both facts it names) had its card that day");
+  assert.deepEqual(await cardsOf(both), [TARGET], "a digest of two events stands on its own");
+  assert.deepEqual(await cardsOf(nextDay), [TARGET], "the event's card of one day does not hold the next day's");
+});
+
 test("enabling a group excludes earlier content and includes content arriving at its activation time", async () => {
   const enabledAt = new Date(Date.now() - 60_000);
   const before = requests.length;
@@ -225,6 +408,117 @@ test("concurrent sibling claims reserve a target once, including the pending del
   } finally { release.open(); await holding; }
   await done;
   assert.equal(requests.length - before, 1);
+});
+
+test("the Feishu report group receives each new current edition once and never selected articles", async () => {
+  const now = new Date("2026-11-19T11:00:00+08:00");
+  const enabledAt = new Date(now.getTime() - 60_000);
+  const old = new Date(now.getTime() - 120_000);
+  const reportWebhook = "https://delivery.invalid/reports";
+  const editions = { daily: dueDaily(now), weekly: dueWeekly(now), monthly: dueMonthly(now) } as const;
+  const calls: Array<{ url: string; title: string; links: string[]; text: string[]; bytes: number }> = [];
+  const previousFetch = globalThis.fetch;
+  let rejectNextReport = false;
+  process.env.FEISHU_REPORT_WEBHOOK_URL = reportWebhook;
+  await ensureContentTargets();
+  await sql`UPDATE notify_targets SET enabled = true, enabled_at = ${enabledAt} WHERE key = ${FEISHU_REPORT_TARGET}`;
+  const content = { lead: { title: "The main story", leadParagraph: "The overview" } };
+  const entry = (title: string) => ({ itemId: `${T}-${title}`, title, summary: `摘要：${title}`, sourceUrl: `https://example.com/${title}` });
+  const story = entry("main");
+  const flash = entry("flash");
+  const pick = entry("pick");
+  const removed = { ...entry("removed"), itemId: await selectedItem() };
+  await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${removed.itemId}`;
+  const daily = { leadItemId: story.itemId, sections: [{ label: "要闻", items: [story, removed] }],
+    highlights: [story.itemId, pick.itemId], picks: [pick], flashes: [flash] };
+  for (const [kind, key] of Object.entries(editions)) {
+    await sql`INSERT INTO reports (kind, key, window_start, window_end, content, generated_at, created_at)
+      VALUES (${kind}, ${key}, ${old}, ${now}, ${sql.json(kind === "daily" ? daily : content)}, ${now}, ${kind === "daily" ? old : now})`;
+  }
+  await sql`INSERT INTO reports (kind, key, window_start, window_end, content, generated_at, created_at)
+    VALUES ('daily', '2026-11-18', ${old}, ${now}, ${sql.json(content)}, ${now}, ${now})`;
+
+  globalThis.fetch = (async (input, init) => {
+    const body = String(init?.body);
+    const { card } = JSON.parse(body);
+    const elements = card.body?.elements ?? [];
+    calls.push({ url: String(input), title: card.header?.title.content,
+      links: elements.flatMap((e: any) => (e.behaviors ?? []).map((b: any) => b.default_url)),
+      text: elements.flatMap((e: any) => e.tag === "div" ? [e.text.content] : []), bytes: Buffer.byteLength(body) });
+    const code = rejectNextReport ? 1 : 0;
+    rejectNextReport = false;
+    return Response.json({ code });
+  }) as typeof fetch;
+  try {
+    await pushSelected(await selectedItem());
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, WEBHOOK);
+    calls.length = 0;
+    await Promise.all([pushDueReports(now), pushDueReports(now)]);
+    assert.deepEqual(calls.flatMap((c) => c.links).sort(), [
+      `${config.siteUrl}/monthly/${editions.monthly}`, `${config.siteUrl}/weekly/${editions.weekly}`,
+    ]);
+    await sql`UPDATE reports SET created_at = ${now} WHERE kind = 'daily' AND key = ${editions.daily}`;
+    rejectNextReport = true;
+    await pushDueReports(now);
+    await pushDueReports(now);
+    assert.equal(calls.length, 3);
+    const dailyCard = calls[2]!;
+    assert.match(dailyCard.title, /日报/);
+    assert.deepEqual(dailyCard.links, [story.sourceUrl, pick.sourceUrl, flash.sourceUrl, `${config.siteUrl}/daily/${editions.daily}`]);
+    for (const item of [story, flash, pick]) assert.match(dailyCard.text.join("\n"), new RegExp(item.summary));
+    assert.doesNotMatch(dailyCard.text.join("\n"), /removed/);
+    assert.ok(calls.every((c) => c.url === reportWebhook));
+    const [failed] = await sql<{ id: number; status: string }[]>`SELECT id, status FROM deliveries
+      WHERE target_key = ${FEISHU_REPORT_TARGET} AND dedupe_key = ${`report:daily:${editions.daily}`}`;
+    assert.equal(failed!.status, "failed");
+    assert.equal((await resendDelivery(failed!.id)).status, "sent");
+    assert.deepEqual(calls[3], dailyCard);
+
+    const nextDay = new Date(now.getTime() + 86_400_000);
+    const entries = Array.from({ length: 22 }, (_, i) => ({ ...entry(`news-${i}`),
+      summary: "详".repeat(200), sourceUrl: `https://example.com/news/${i}?ref=${"a".repeat(1600)}` }));
+    await sql`INSERT INTO reports (kind, key, window_start, window_end, content, generated_at, created_at)
+      VALUES ('daily', ${dueDaily(nextDay)}, ${now}, ${nextDay}, ${sql.json({ sections: [{ label: "要闻", items: entries.slice(0, 12) }], flashes: entries.slice(12) })}, ${nextDay}, ${nextDay})`;
+    calls.length = 0;
+    rejectNextReport = true;
+    await Promise.all([pushDueReports(nextDay), pushDueReports(nextDay)]);
+    await pushDueReports(nextDay);
+    assert.ok(calls.length > 1, "a long issue is split into cards");
+    assert.ok(calls.every((c) => c.url === reportWebhook && c.bytes <= 20_000));
+    const fullDailyUrl = `${config.siteUrl}/daily/${dueDaily(nextDay)}`;
+    assert.ok(calls.every((c) => c.links.at(-1) === fullDailyUrl));
+    assert.deepEqual(calls.flatMap((c) => c.links.slice(0, -1)), entries.map((item) => item.sourceUrl));
+
+    // Recreate a worker stopping on its first card, before it can claim the remaining cards.
+    const splitSubject = `daily:${dueDaily(nextDay)}`;
+    const remainingCards = calls.slice(1);
+    const [interrupted] = await sql<{ id: number }[]>`UPDATE deliveries SET status = 'sending', sent_at = NULL,
+      updated_at = now() - interval '16 minutes'
+      WHERE target_key = ${FEISHU_REPORT_TARGET} AND dedupe_key = ${`report:${splitSubject}:part:1`} AND status = 'failed' RETURNING id`;
+    await sql`DELETE FROM deliveries WHERE target_key = ${FEISHU_REPORT_TARGET} AND subject_kind = 'report'
+      AND subject_id LIKE ${`${splitSubject}:part:%`} AND id <> ${interrupted!.id}`;
+    calls.length = 0;
+    await pushDueReports(nextDay);
+    assert.equal(calls.length, 0);
+    await markStaleDeliveries();
+    const [stale] = await sql<{ status: string }[]>`SELECT status FROM deliveries WHERE id = ${interrupted!.id}`;
+    assert.equal(stale!.status, "unknown");
+    await pushDueReports(nextDay);
+    await pushDueReports(nextDay);
+    assert.deepEqual(calls, remainingCards);
+
+    const quietDay = new Date(nextDay.getTime() + 86_400_000);
+    await sql`INSERT INTO reports (kind, key, window_start, window_end, content, generated_at, created_at)
+      VALUES ('daily', ${dueDaily(quietDay)}, ${nextDay}, ${quietDay}, ${sql.json(content)}, ${quietDay}, ${quietDay})`;
+    calls.length = 0;
+    await pushDueReports(quietDay);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]!.links, [`${config.siteUrl}/daily/${dueDaily(quietDay)}`]);
+  } finally {
+    globalThis.fetch = previousFetch;
+    delete process.env.FEISHU_REPORT_WEBHOOK_URL;
+  }
 });
 
 test("payload compaction keeps delivery identities and every unsettled or failed payload", async () => {

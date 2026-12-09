@@ -144,6 +144,7 @@ const OWNERS: Record<string, string> = {
   selectbench_runs: "admin/selectbench.ts", selectbench_results: "admin/selectbench.ts",
   audit_log: "audit.ts",
   feedback_submission_state: "operations/feedback.ts",
+  media_revocations: "media/revocations.ts",
 };
 
 // Engine settings keys that belong to one owner; callers read and write them through that owner's functions.
@@ -658,6 +659,7 @@ test("paid providers route through receipts and restrict unknown-outcome re-bill
 test("paid provider calls never run inside sql.begin transactions", () => {
   const paidCallNames = new Set([
     "chatJson", "chatText", "embed", "embedTexts", "embedBatch",
+    "ensureEmbeddings", "ensureInt8Embeddings", "embedTextsEphemeral",
     "fetchViaJina", "paidRequest", "fetchXPosts", "fetchXUser", "fetchXThread", "socialDataRequest",
   ]);
   const found: string[] = [];
@@ -748,4 +750,12 @@ test("shared UI primitives in components/ui do not depend on features, routes, o
     return !!target && (target.startsWith("apps/web/app/features/") || target.startsWith("apps/web/app/routes/") || target.startsWith("modules/"));
   });
   assert.deepEqual(found, [], "keep components/ui pure; move feature-specific views to features/ or the owning module's web/ folder");
+});
+
+test("shared clustering engine under events/ stays industry-agnostic without hardcoded AI brand regexes", () => {
+  const brandLiteral = /\b(?:openai|anthropic|deepseek|gemini|claude|qwen|minimax|zhipu|bytedance|longcat|mimo)\b/i;
+  const hardcoded = sources(`${BACKEND}/events`)
+    .filter(({ text }) => brandLiteral.test(stripComments(text)))
+    .map(({ file }) => file);
+  assert.deepEqual(hardcoded, [], "packages/backend/src/events/ must receive industry vocabularies via @aihot/industry/taxonomy GROUPING_PACK, never hardcode AI brand patterns");
 });

@@ -11,11 +11,15 @@ import { postWebhook } from "./feishu.ts";
 import { postDingtalk } from "./dingtalk.ts";
 import { selectedContent } from "./selected-content.ts";
 
+export const FEISHU_REPORT_TARGET = "feishu-reports";
+
 export interface DeliveryRequest {
   /** "selected" for the engine's cards; a module's deliveries carry its own kind. */
   subjectKind: string;
   subjectId: string;
   dedupeKey: string;
+  /** Other identities that stand for this one (an event's merged events that day): a target holding a delivery under one of them is not sent this one. */
+  heldBy?: string[];
   /** When the underlying content appeared; older than a target's enabled_at means skip. */
   contentAt: Date;
   card: unknown;
@@ -25,7 +29,8 @@ export interface DeliveryRequest {
   targetKey?: string;
   /**
    * Other subjects that stand for the same news (the other reports of the fact): a target that was
-   * already sent one of them, or may have been, is not sent this one.
+   * already sent one of them, may have been, or holds one that failed and may still be sent by hand,
+   * is not sent this one.
    */
   siblings?: string[];
 }
@@ -49,6 +54,7 @@ export async function ensureContentTargets() {
     INSERT INTO notify_targets (key, purpose, kind, enabled, config_ref, note) VALUES
       ('feishu-content-main', 'content', 'feishu_webhook', false, 'FEISHU_PUSH_WEBHOOK_URL', '飞书内容主群'),
       ('feishu-content-mirror', 'content', 'feishu_webhook', false, 'FEISHU_PUSH_MIRROR_WEBHOOK_URL', '飞书内容镜像群'),
+      (${FEISHU_REPORT_TARGET}, 'content', 'feishu_webhook', false, 'FEISHU_REPORT_WEBHOOK_URL', '飞书日报、周报、月报'),
       ('dingtalk-content-main', 'content', 'dingtalk_webhook', false, 'DINGTALK_PUSH_WEBHOOK_URL', '钉钉内容群')
     ON CONFLICT (key) DO NOTHING`;
 }
@@ -69,9 +75,13 @@ async function sendDelivery(id: number, kind: string, url: string, message: unkn
 
 export async function deliverContent(req: DeliveryRequest): Promise<Array<{ target: string; status: string }>> {
   // A selected article may acquire a different fact after correction. Its own previous delivery
-  // still counts, even when the dedupe key changes. Other kinds of push keep their own keys.
-  const sentSubjects = req.subjectKind === "selected" ? [req.subjectId, ...(req.siblings ?? [])] : (req.siblings ?? []);
+  // still counts, even when the dedupe key changes, whatever became of it: a drop is final too.
+  // A sibling's counts while it was sent, may have been, or failed and may still be sent by hand.
+  // Other kinds of push keep their own keys.
+  const own = req.subjectKind === "selected" ? [req.subjectId] : [];
+  const siblings = req.siblings ?? [];
   const targets = await sql<{ key: string; kind: string }[]>`SELECT key, kind FROM notify_targets WHERE purpose = 'content' AND enabled
+    AND (key = ${FEISHU_REPORT_TARGET}) = ${req.subjectKind === "report"}
     AND (${req.targetKey ?? null}::text IS NULL OR key = ${req.targetKey ?? null}) ORDER BY key`;
   const results: Array<{ target: string; status: string }> = [];
   for (const target of targets) {
@@ -88,10 +98,15 @@ export async function deliverContent(req: DeliveryRequest): Promise<Array<{ targ
       const [t] = await tx<Target[]>`SELECT key, kind, enabled_at, config_ref FROM notify_targets
         WHERE key = ${target.key} AND purpose = 'content' AND enabled FOR UPDATE`;
       if (!t || (t.enabled_at && req.contentAt < t.enabled_at)) return null;
-      if (sentSubjects.length) {
+      if (own.length || siblings.length) {
         const [told] = await tx`SELECT 1 FROM deliveries WHERE target_key = ${t.key} AND subject_kind = ${req.subjectKind}
-          AND subject_id = ANY(${sentSubjects}::text[]) AND status IN ('pending', 'sent', 'unknown', 'sending') LIMIT 1`;
+          AND (subject_id = ANY(${own}::text[])
+            OR (subject_id = ANY(${siblings}::text[]) AND status IN ('pending', 'sent', 'unknown', 'sending', 'failed'))) LIMIT 1`;
         if (told) return null;
+      }
+      if (req.heldBy?.length) {
+        const [held] = await tx`SELECT 1 FROM deliveries WHERE target_key = ${t.key} AND dedupe_key = ANY(${req.heldBy}::text[]) LIMIT 1`;
+        if (held) return null;
       }
       const [row] = await tx<{ id: number }[]>`
         INSERT INTO deliveries (target_key, subject_kind, subject_id, dedupe_key, status, payload)
@@ -135,6 +150,7 @@ export async function resendDelivery(id: number, version?: string): Promise<{ st
   if (d.status !== "unknown" && d.status !== "failed") throw new Conflict("这条投递不需要处理");
   if (!pushEnabled(d.kind)) throw new Error("content push is disabled in this environment");
   if (!d.enabled) throw new Conflict("这个推送群已停用");
+  if ((d.target_key === FEISHU_REPORT_TARGET) !== (d.subject_kind === "report")) throw new Conflict("内容和推送目的地不匹配");
   const current = d.subject_kind === "selected" ? await selectedContent(d.subject_id) : null;
   if (current && (current.status !== "ready" || (d.enabled_at && current.article.discovered_at < d.enabled_at))) {
     throw new Conflict("这条内容已不再符合推送条件");
