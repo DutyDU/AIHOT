@@ -300,6 +300,27 @@ export interface StoryFactView {
  */
 export const STORY_INDEX_MIN_SOURCES = 2;
 
+export interface StoryArchiveEntry {
+  publicId: string;
+  title: string;
+  summary: string | null;
+  status: "active" | "watching" | "settled";
+  sourceCount: number;
+  reportCount: number;
+  firstReportAt: string | null;
+  latestAt: string | null;
+  topics: TopicLink[];
+}
+
+export interface StoriesArchiveResponse {
+  entries: StoryArchiveEntry[];
+  page: number;
+  pageCount: number;
+  pageSize: number;
+  total: number;
+  latestAt: string | null;
+}
+
 export interface StoryDetail {
   publicId: string;
   title: string;

@@ -1,5 +1,5 @@
 import { redirect, useLoaderData } from "react-router";
-import { SITE, subjectAfter } from "@aihot/site";
+import { SITE } from "@aihot/site";
 import type { Route } from "./+types/home";
 import type { TimelineResponse } from "@aihot/contracts/site";
 import { displayTagIn } from "@aihot/contracts/taxonomy";
@@ -61,9 +61,7 @@ export default function Home() {
       <ActiveFilters base="/" category={filters.category} channel={filters.channel} tag={filters.tag} />
       <div className="lg:flex lg:items-center lg:gap-1.5">
         <h1 className="sr-only lg:not-sr-only lg:text-ui-heading-lg lg:font-semibold lg:leading-[1.3] lg:text-ink">
-          {shownTag
-            ? `#${shownTag}`
-            : t(subjectAfter("今日", "资讯精选"), SITE.subject ? `Today's Top ${SITE.subject} News` : "Today's Top News")}
+          {shownTag ? `#${shownTag}` : t("精选", "Top Picks")}
         </h1>
         {filters.tag && <TagClear base="/" tag={filters.tag} />}
       </div>
