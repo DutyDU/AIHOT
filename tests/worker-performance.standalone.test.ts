@@ -15,6 +15,7 @@ import { sql, type Db } from "@aihot/backend/db";
 import { QUEUES, QUEUE_OPTIONS } from "@aihot/backend/jobs/queue";
 import { decodeInt8Vector, dotInt8, encodeInt8Vector } from "@aihot/contracts/grouping";
 import { ActiveEditorialIndex, SignalWaitingRing } from "@aihot/backend/events/index";
+import { hotRankingChanged, type HotEntry } from "@aihot/backend/events/hot";
 import { cosine32 } from "@aihot/backend/events/recall";
 import { extractSignature } from "@aihot/backend/events/signature";
 import { enterModelCircuit, recordModelHealth, type ModelCircuit } from "@aihot/backend/providers/circuit";
@@ -32,12 +33,33 @@ test("worker configures the database, image cache and four requests per origin b
   assert.match(main, /setOriginConcurrencyLimit\(4\)/);
 });
 
-test("public share cards are warmed before the first push and ranking comparisons include all displayed fields", () => {
+test("public share cards are warmed before the first push and ranking comparisons include all displayed fields while ignoring decay drift", () => {
   const notify = source("packages/backend/src/jobs/notify.ts");
   assert.match(notify, /if \(!attempt\) await warmShareImage\(articleId\);[^]*?const outcome = await pushSelected\(articleId\)/);
-  const ranking = source("packages/backend/src/events/hot.ts");
-  assert.match(ranking, /entries IS DISTINCT FROM \(SELECT entries FROM prior\) AS changed/);
-  assert.match(ranking, /if \(row!\.changed\) await notifyPublicCache\("lists"\)/);
+  const base: HotEntry = {
+    rank: 1, storyId: 1, storyPublicId: "p1", title: "Story A", heat: 12.4, trend: "flat", trendPct: 2.1,
+    badges: ["new"], participantCount: 4, sourceCount: 3, signalCount: 1, reportCount: 4,
+    sourceNames: ["A", "B"], latestAt: "2026-12-10T00:00:00.000Z", firstReportAt: "2026-12-09T20:00:00.000Z",
+    representativeItemId: "item-1", representativeUrl: "https://example.org/1", representativeSource: "A",
+    participants: [{ sourceId: "s1", name: "A", kind: "editorial", tier: "T1" }],
+  };
+  assert.equal(hotRankingChanged([base], [{ ...base, heat: 12.2, trendPct: 1.8 }]), false, "decay-only heat/trendPct drift does not trigger cache invalidation");
+  assert.equal(hotRankingChanged([base], [{ ...base, heat: 13.4 }]), true, "upward visible heat jump from new evidence invalidates immediately");
+  for (const mutated of [
+    { ...base, rank: 2 },
+    { ...base, storyId: 2 },
+    { ...base, title: "Story B" },
+    { ...base, trend: "up" as const },
+    { ...base, badges: [] },
+    { ...base, participantCount: 5 },
+    { ...base, sourceCount: 4 },
+    { ...base, signalCount: 2 },
+    { ...base, sourceNames: ["A", "C"] },
+    { ...base, representativeItemId: "item-2" },
+    { ...base, participants: [{ sourceId: "s1", name: "A", kind: "editorial" as const, tier: "T2" }] },
+  ]) {
+    assert.equal(hotRankingChanged([base], [mutated]), true);
+  }
 });
 
 test("watchdog sends once and outside the claim transaction", () => {
@@ -523,4 +545,96 @@ test("scores and structure overlap, and only successful structure allows a paid 
       }
     }
   `], {timeout: 10_000, stdio: "pipe"});
+});
+
+test("the English worker avoids SQL SHA-256 full-table scans on publications", () => {
+  const eng = source("packages/backend/src/editorial/english.ts");
+  assert.doesNotMatch(eng, /sha256\s*\(\s*convert_to/i, "never hash publications columns in SQL");
+  assert.match(eng, /p\.visibility = 'public' AND p\.selected AND p\.timeline_at >/);
+  assert.match(eng, /p\.visibility = 'public' AND p\.indexable AND p\.timeline_at >/);
+  assert.match(eng, /p\.updated_at >=/);
+});
+
+test("the English on-demand guard blocks bots, spoofed SSR headers and rate floods while allowing bounded human browser demand", async () => {
+  const { createEnglishDemandGuard, isHumanBrowserUa } = await import("../apps/api/src/http/english-demand.ts");
+  const { englishDemandHeaders } = await import("../apps/web/app/lib/api.server.ts");
+
+  const browserUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  assert.equal(isHumanBrowserUa(browserUa), true);
+  for (const bad of ["", "curl/8.5.0", "lightMyRequest", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "Mozilla/5.0 HeadlessChrome/131.0.0.0", "Mozilla/5.0 (compatible; GPTBot/1.0)"]) {
+    assert.equal(isHumanBrowserUa(bad), false, `reject UA: ${bad}`);
+  }
+
+  // SSR header forwarding filters zh, prefresh, and bots before hitting the API.
+  assert.equal(englishDemandHeaders(new Request("http://web.local/items/a", { headers: { "user-agent": browserUa } }), "zh"), undefined);
+  assert.equal(englishDemandHeaders(new Request("http://web.local/en/items/a", { headers: { "user-agent": "Googlebot/2.1" } }), "en"), undefined);
+  assert.equal(englishDemandHeaders(new Request("http://web.local/en/items/a", { headers: { "user-agent": browserUa, "x-aihot-internal-prefresh": "tok" } }), "en"), undefined);
+  assert.deepEqual(
+    englishDemandHeaders(new Request("http://web.local/en/items/a", { headers: { "user-agent": browserUa, "x-real-ip": "198.51.100.7" } }), "en"),
+    { "x-aihot-client-ua": browserUa, "x-aihot-client-ip": "198.51.100.7" },
+  );
+
+  let clock = 1_700_000_000_000;
+  const submitted: Array<{ kind: string; key: string }> = [];
+  const guard = createEnglishDemandGuard({
+    enabled: () => true,
+    now: () => clock,
+    submit: (target, singletonKey) => { submitted.push({ kind: target.kind, key: singletonKey }); },
+  });
+
+  const fakeReq = (headers: Record<string, string>, remoteAddress = "127.0.0.1") =>
+    ({ headers, socket: { remoteAddress } }) as unknown as import("fastify").FastifyRequest;
+
+  // External caller trying to spoof x-aihot-ssr + x-aihot-client-ua while sending bot UA is rejected.
+  assert.equal(
+    guard(fakeReq({ "user-agent": "curl/8.5.0", "x-real-ip": "198.51.100.1", "x-aihot-ssr": "1", "x-aihot-client-ua": browserUa }), { kind: "item", id: "spoof-1" }),
+    false,
+  );
+  // Loopback SSR missing x-aihot-client-ua (bot filtered by apps/web) is rejected.
+  assert.equal(guard(fakeReq({ "x-aihot-ssr": "1", "user-agent": "undici" }), { kind: "item", id: "ssr-bot" }), false);
+
+  // Legitimate loopback SSR human visit succeeds, deduplicates the same target for 10 min, and caps per-IP at 3/10min.
+  const ssrHuman = (ip: string) => fakeReq({ "x-aihot-ssr": "1", "x-aihot-client-ua": browserUa, "x-aihot-client-ip": ip });
+  assert.equal(guard(ssrHuman("198.51.100.2"), { kind: "item", id: "i1" }), true);
+  assert.equal(guard(ssrHuman("198.51.100.3"), { kind: "item", id: "i1" }), false, "same target cooled down across IPs");
+  assert.equal(guard(ssrHuman("198.51.100.2"), { kind: "item", id: "i2" }), true);
+  assert.equal(guard(ssrHuman("198.51.100.2"), { kind: "item", id: "i3" }), true);
+  assert.equal(guard(ssrHuman("198.51.100.2"), { kind: "item", id: "i4" }), false, "per-IP 10-min cap blocks 4th request");
+
+  // Global 10-min cap (10 total) stops distributed floods across many IPs.
+  for (let k = 4; k <= 10; k++) {
+    assert.equal(guard(ssrHuman(`198.51.100.${k + 10}`), { kind: "item", id: `g-${k}` }), true);
+  }
+  assert.equal(guard(ssrHuman("198.51.100.99"), { kind: "item", id: "g-11" }), false, "global 10-min cap blocks 11th request");
+  assert.equal(submitted.length, 10);
+
+  // After 10 minutes + 1ms, the short window clears until the 24h cap (60) is hit.
+  for (let window = 1; window <= 5; window++) {
+    clock += 10 * 60_000 + 1;
+    for (let k = 0; k < 10; k++) {
+      assert.equal(guard(ssrHuman(`198.51.${window}.${k}`), { kind: "story", storyId: window * 100 + k }), true);
+    }
+  }
+  assert.equal(submitted.length, 60);
+  clock += 10 * 60_000 + 1;
+  assert.equal(guard(ssrHuman("198.51.99.1"), { kind: "item", id: "over-day-cap" }), false, "24h global cap blocks 61st request");
+
+  // Async enqueue rejection rolls back cooldown and quotas and logs a warning instead of locking out the target.
+  let shouldFail = true;
+  let warnings = 0;
+  const retryable = createEnglishDemandGuard({
+    enabled: () => true,
+    now: () => clock,
+    submit: () => (shouldFail ? Promise.reject(new Error("queue unavailable")) : Promise.resolve("job-1")),
+  });
+  const warnReq = {
+    headers: { "x-aihot-ssr": "1", "x-aihot-client-ua": browserUa, "x-aihot-client-ip": "198.51.100.55" },
+    socket: { remoteAddress: "127.0.0.1" },
+    log: { warn: () => { warnings++; } },
+  } as unknown as import("fastify").FastifyRequest;
+  assert.equal(retryable(warnReq, { kind: "item", id: "transient-fail" }), true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(warnings, 1, "async enqueue rejection must be logged");
+  shouldFail = false;
+  assert.equal(retryable(warnReq, { kind: "item", id: "transient-fail" }), true, "rolled-back target must be immediately retryable after transient failure");
 });
